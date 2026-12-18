@@ -99,6 +99,8 @@ fn assert_macros_config(config: &config::macros::Config) {
         config.column_override(r#""My Schema"."My Table""#, r#""My Column""#),
         Some("crate::types::MyType"),
     );
+
+    assert!(config.test.use_template_db);
 }
 
 fn assert_migrate_config(config: &config::migrate::Config) {

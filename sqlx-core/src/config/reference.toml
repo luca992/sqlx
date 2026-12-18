@@ -156,6 +156,13 @@ numeric = "rust_decimal"
 [macros.table-overrides.'"My Schema"."My Table"']
 '"My Column"' = "crate::types::MyType"
 
+# Configuration for `#[sqlx::test]`.
+[macros.test]
+# Copy each test database from a template that already has the migrations applied. Postgres only.
+#
+# Defaults to `false`.
+use-template-db = true
+
 ###############################################################################################
 
 # Configuration for migrations when executed using `sqlx::migrate!()` or through `sqlx-cli`.

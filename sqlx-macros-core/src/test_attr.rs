@@ -166,6 +166,8 @@ fn expand_advanced(args: AttributeArgs, input: syn::ItemFn) -> crate::Result<Tok
         _ => quote! {},
     };
 
+    let use_template_db = config.macros.test.use_template_db;
+
     Ok(quote! {
         #(#attrs)*
         #[::core::prelude::v1::test]
@@ -177,6 +179,8 @@ fn expand_advanced(args: AttributeArgs, input: syn::ItemFn) -> crate::Result<Tok
             let mut args = ::sqlx::testing::TestArgs::new(concat!(module_path!(), "::", stringify!(#name)));
 
             #migrations
+
+            args.use_template_db = #use_template_db;
 
             args.fixtures(&[#(#fixtures),*]);
 

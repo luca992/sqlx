@@ -225,6 +225,9 @@ pub struct Config {
     /// '"My Column"' = "crate::types::MyType"
     /// ```
     pub table_overrides: BTreeMap<TableName, BTreeMap<ColumnName, RustType>>,
+
+    /// Configuration for `#[sqlx::test]`.
+    pub test: TestConfig,
 }
 
 #[derive(Debug, Default)]
@@ -415,4 +418,21 @@ impl NumericCrate {
             Self::RustDecimal => Some("rust_decimal"),
         }
     }
+}
+
+/// Configuration for `#[sqlx::test]`.
+#[derive(Debug, Default)]
+#[cfg_attr(
+    feature = "sqlx-toml",
+    derive(serde::Deserialize),
+    serde(default, rename_all = "kebab-case", deny_unknown_fields)
+)]
+pub struct TestConfig {
+    /// Create each test database as a copy of a template database that already has the test's
+    /// migrations applied, instead of applying them to each test database. Postgres only.
+    ///
+    /// Off by default because tests then cannot rely on what a copy does not carry over, such as
+    /// settings a migration applies with `ALTER DATABASE ... SET`. Templates are kept between runs,
+    /// and changing the migrations replaces their template.
+    pub use_template_db: bool,
 }
