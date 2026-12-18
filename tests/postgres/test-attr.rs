@@ -199,3 +199,74 @@ macro_rules! macro_using_test {
     };
 }
 macro_using_test!("tests/postgres/migrations");
+
+#[test]
+fn it_copies_a_migrated_template() {
+    async fn installed_on(pool: PgPool) -> sqlx::Result<Vec<String>> {
+        sqlx::query_scalar("SELECT installed_on::text FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+    }
+
+    let copy = |test_path| copy_migrated_template(&MIGRATOR, test_path, installed_on);
+
+    // Copies of one template share the time its migrations were applied.
+    assert_eq!(
+        copy("it_copies_a_migrated_template::first"),
+        copy("it_copies_a_migrated_template::second"),
+    );
+}
+
+#[test]
+fn it_replaces_the_template_of_earlier_migrations() {
+    async fn installed_on(pool: PgPool) -> sqlx::Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT installed_on::text FROM _sqlx_replaced_migrations ORDER BY version",
+        )
+        .fetch_all(&pool)
+        .await
+    }
+
+    // Their own migrations table keeps these templates apart from the other tests' template.
+    let migrator = |count: usize| -> &'static sqlx::migrate::Migrator {
+        Box::leak(Box::new(sqlx::migrate::Migrator {
+            migrations: MIGRATOR.migrations[..count].to_vec().into(),
+            table_name: "_sqlx_replaced_migrations".into(),
+            ..MIGRATOR
+        }))
+    };
+    let (earlier, later) = (migrator(1), migrator(2));
+    let copy = |migrator, test_path| copy_migrated_template(migrator, test_path, installed_on);
+
+    let before = copy(
+        earlier,
+        "it_replaces_the_template_of_earlier_migrations::before",
+    );
+    copy(
+        later,
+        "it_replaces_the_template_of_earlier_migrations::later",
+    );
+
+    // Building the later template dropped the earlier one, so this copy comes from a rebuild.
+    assert_ne!(
+        before,
+        copy(
+            earlier,
+            "it_replaces_the_template_of_earlier_migrations::after"
+        ),
+    );
+}
+
+fn copy_migrated_template<Fut>(
+    migrator: &'static sqlx::migrate::Migrator,
+    test_path: &'static str,
+    test: fn(PgPool) -> Fut,
+) -> Vec<String>
+where
+    Fut: std::future::Future<Output = sqlx::Result<Vec<String>>>,
+{
+    let mut args = sqlx::testing::TestArgs::new(test_path);
+    args.migrator(migrator);
+    args.use_template_db = true;
+    sqlx::testing::TestFn::run_test(test, args).unwrap()
+}

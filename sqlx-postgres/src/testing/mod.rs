@@ -4,7 +4,9 @@ use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use sqlx_core::connection::Connection;
+use sqlx_core::migrate::Migrator;
 use sqlx_core::query_builder::QueryBuilder;
 use sqlx_core::query_scalar::query_scalar;
 use sqlx_core::sql_str::AssertSqlSafe;
@@ -16,6 +18,8 @@ use crate::query::query;
 use crate::{PgConnectOptions, PgConnection, Postgres};
 
 pub(crate) use sqlx_core::testing::*;
+
+const TEMPLATE_LOCK_KEY: i64 = i64::from_be_bytes(*b"sqlxtmpl");
 
 // Using a blocking `OnceLock` here because the critical sections are short.
 static MASTER_POOL: OnceLock<Pool<Postgres>> = OnceLock::new();
@@ -164,9 +168,19 @@ async fn test_context(args: &TestArgs) -> Result<TestContext<Postgres>, Error> {
     .execute(&mut *conn)
     .await?;
 
-    let create_command = format!("create database {db_name:?}");
-    debug_assert!(create_command.starts_with("create database \""));
-    conn.execute(AssertSqlSafe(create_command)).await?;
+    match args.migrator {
+        Some(migrator) if args.use_template_db => {
+            // Building a template can take a while, so don't hold a pool connection meanwhile.
+            drop(conn);
+            create_from_migrated_template(&master_pool.connect_options(), migrator, &db_name)
+                .await?;
+        }
+        _ => {
+            let create_command = format!("create database {db_name:?}");
+            debug_assert!(create_command.starts_with("create database \""));
+            conn.execute(AssertSqlSafe(create_command)).await?;
+        }
+    }
 
     Ok(TestContext {
         pool_opts: PoolOptions::new()
@@ -184,6 +198,112 @@ async fn test_context(args: &TestArgs) -> Result<TestContext<Postgres>, Error> {
             .database(&db_name),
         db_name,
     })
+}
+
+/// Creates the test database as a copy of a template database with the migrator's migrations
+/// applied, building the template if it does not exist yet.
+async fn create_from_migrated_template(
+    master_opts: &PgConnectOptions,
+    migrator: &Migrator,
+    db_name: &str,
+) -> Result<(), Error> {
+    // Templates are named per database, because advisory locks only cover the current database, and
+    // per migrations table, so that a new version of the migrations replaces the template of the old.
+    let mut migrations_table = Sha256::new();
+    migrations_table.update(master_opts.get_database().unwrap_or_default());
+    migrations_table.update(&*migrator.table_name);
+    let mut migrations = Sha256::new();
+    for migration in migrator.iter() {
+        migrations.update(migration.version.to_le_bytes());
+        migrations.update(&*migration.checksum);
+    }
+    let prefix = format!(
+        "_sqlx_template_{}_",
+        hex::encode(&migrations_table.finalize()[..8])
+    );
+    let template_name = format!("{prefix}{}", hex::encode(&migrations.finalize()[..15]));
+
+    let mut conn = PgConnection::connect_with(master_opts).await?;
+
+    // Copies hold the lock shared and builds hold it exclusively,
+    // so a build never drops a template while it is being copied.
+    loop {
+        advisory_lock(&mut conn, "pg_advisory_lock_shared").await?;
+        if template_exists(&mut conn, &template_name).await? {
+            break;
+        }
+        advisory_lock(&mut conn, "pg_advisory_unlock_shared").await?;
+
+        advisory_lock(&mut conn, "pg_advisory_lock").await?;
+        if !template_exists(&mut conn, &template_name).await? {
+            build_template(&mut conn, master_opts, migrator, &prefix, &template_name).await?;
+        }
+        advisory_lock(&mut conn, "pg_advisory_unlock").await?;
+    }
+
+    conn.execute(AssertSqlSafe(format!(
+        "create database {db_name:?} template {template_name:?}"
+    )))
+    .await?;
+
+    // Closing the connection releases the shared lock.
+    conn.close().await?;
+
+    Ok(())
+}
+
+async fn build_template(
+    conn: &mut PgConnection,
+    master_opts: &PgConnectOptions,
+    migrator: &Migrator,
+    prefix: &str,
+    template_name: &str,
+) -> Result<(), Error> {
+    // Templates of earlier versions of these migrations, and any unfinished build of this one.
+    let replaced: Vec<String> =
+        query_scalar("select datname from pg_database where starts_with(datname, $1)")
+            .bind(prefix)
+            .fetch_all(&mut *conn)
+            .await?;
+    for name in replaced {
+        conn.execute(AssertSqlSafe(format!(
+            "alter database {name:?} with is_template false"
+        )))
+        .await?;
+        conn.execute(AssertSqlSafe(format!("drop database {name:?}")))
+            .await?;
+    }
+
+    conn.execute(AssertSqlSafe(format!("create database {template_name:?}")))
+        .await?;
+
+    let mut template_conn =
+        PgConnection::connect_with(&master_opts.clone().database(template_name)).await?;
+    migrator.run_direct(None, &mut template_conn, false).await?;
+    template_conn.close().await?;
+
+    // Copying a database fails while any session is connected to it.
+    conn.execute(AssertSqlSafe(format!(
+        "alter database {template_name:?} with is_template true allow_connections false"
+    )))
+    .await?;
+
+    Ok(())
+}
+
+async fn template_exists(conn: &mut PgConnection, template_name: &str) -> Result<bool, Error> {
+    query_scalar("select exists(select 1 from pg_database where datname = $1 and datistemplate)")
+        .bind(template_name)
+        .fetch_one(conn)
+        .await
+}
+
+async fn advisory_lock(conn: &mut PgConnection, function: &str) -> Result<(), Error> {
+    query(AssertSqlSafe(format!("select {function}($1)")))
+        .bind(TEMPLATE_LOCK_KEY)
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 async fn do_cleanup(conn: &mut PgConnection, db_name: &str) -> Result<(), Error> {
